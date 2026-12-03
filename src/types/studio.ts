@@ -1,11 +1,17 @@
 export type Locale = "ckb" | "en";
 
+export type StudioToolTab = "enhance" | "presets" | "adjust" | "crop" | "batch";
+
+export type CompareViewMode = "split" | "side_by_side" | "after";
+
 export type GradePresetId =
   | "original"
   | "natural_daylight"
   | "clean_editorial"
   | "cinematic_warm"
   | "moody_cold"
+  | "golden_portrait"
+  | "studio_velvet"
   | "classic_mono";
 
 export interface GradeSettings {
@@ -16,14 +22,24 @@ export interface GradeSettings {
   contrast: number;
   /** White balance warmth in [-100, 100] */
   warmth: number;
+  /** Green <-> Magenta tint in [-100, 100] */
+  tint: number;
   /** Color saturation offset in [-100, 100] */
   saturation: number;
+  /** Smart skin-preserving vibrance in [-100, 100] */
+  vibrance: number;
   /** Luminance sharpening amount in [0, 100] */
   sharpness: number;
   /** Shadow lift / crush in [-100, 100] */
   shadows: number;
   /** Highlight recovery / boost in [-100, 100] */
   highlights: number;
+  /** Matte blacks lift in [0, 100] */
+  fade: number;
+  /** Optical vignette darkening in [0, 100] */
+  vignette: number;
+  /** Organic film grain in [0, 100] */
+  grain: number;
 }
 
 export interface NaturalnessSettings {
@@ -37,6 +53,39 @@ export interface NaturalnessSettings {
   lightingBalance: number;
   /** Edge-protected eye, eyebrow, and hair micro-clarity [0..100]. */
   clarity: number;
+}
+
+export interface HealSpot {
+  id: string;
+  /** Normalized image X coordinate [0..1] on original frame */
+  x: number;
+  /** Normalized image Y coordinate [0..1] on original frame */
+  y: number;
+  /** Normalized radius relative to min(width, height) */
+  radius: number;
+}
+
+export type CropAspectId = "free" | "1:1" | "4:5" | "3:4" | "9:16" | "16:9";
+
+export interface CropRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface TransformSettings {
+  aspect: CropAspectId;
+  crop: CropRect;
+  rotate90: 0 | 90 | 180 | 270;
+  flipH: boolean;
+}
+
+export interface EditSnapshot {
+  naturalnessConfig: NaturalnessSettings;
+  grade: GradeSettings;
+  transform: TransformSettings;
+  healSpots: HealSpot[];
 }
 
 export type JobStatus = "idle" | "enhancing" | "ready" | "error";
@@ -54,10 +103,14 @@ export interface StudioPhotoJob {
   originalUrl: string;
   /** Locally enhanced full-res Object URL (no server/API involved). */
   enhancedUrl: string | null;
-  /** Fingerprint of NaturalnessSettings last rendered into enhancedUrl. */
+  /** Fingerprint of NaturalnessSettings + healSpots last rendered into enhancedUrl. */
   enhancedConfigKey: string | null;
   naturalnessConfig: NaturalnessSettings;
   grade: GradeSettings;
+  transform: TransformSettings;
+  healSpots: HealSpot[];
+  undoStack: EditSnapshot[];
+  redoStack: EditSnapshot[];
   status: JobStatus;
   progress: number;
   processingMs: number | null;
@@ -67,9 +120,7 @@ export interface StudioPhotoJob {
 export interface PresetDefinition {
   id: GradePresetId;
   swatchGradient: string;
-  /** Base tone adjustments layered cleanly on top of user's fine-tuning */
   defaults: Omit<GradeSettings, "preset">;
-  /** Matrix/split-tone parameters consumed by the WebGL2 shader */
   shader: {
     shadowTint: [number, number, number];
     highlightTint: [number, number, number];

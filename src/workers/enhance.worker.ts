@@ -1,7 +1,7 @@
 /// <reference lib="webworker" />
 
 import { enhancePortraitLocally } from "@/lib/image/portraitEnhancer";
-import type { NaturalnessSettings } from "@/types/studio";
+import type { HealSpot, NaturalnessSettings } from "@/types/studio";
 
 export interface EnhanceWorkerRequest {
   requestId: string;
@@ -9,6 +9,7 @@ export interface EnhanceWorkerRequest {
   height: number;
   buffer: ArrayBuffer;
   settings: NaturalnessSettings;
+  healSpots: HealSpot[];
 }
 
 export type EnhanceWorkerResponse =
@@ -32,15 +33,20 @@ export type EnhanceWorkerResponse =
     };
 
 self.onmessage = (event: MessageEvent<EnhanceWorkerRequest>) => {
-  const { requestId, width, height, buffer, settings } = event.data;
+  const { requestId, width, height, buffer, settings, healSpots } = event.data;
   const startedAt = performance.now();
 
   try {
     const input = new ImageData(new Uint8ClampedArray(buffer), width, height);
-    const result = enhancePortraitLocally(input, settings, (progress) => {
-      const msg: EnhanceWorkerResponse = { type: "progress", requestId, progress };
-      self.postMessage(msg);
-    });
+    const result = enhancePortraitLocally(
+      input,
+      settings,
+      (progress) => {
+        const msg: EnhanceWorkerResponse = { type: "progress", requestId, progress };
+        self.postMessage(msg);
+      },
+      healSpots,
+    );
 
     const outBuffer = result.data.buffer as ArrayBuffer;
     const doneMsg: EnhanceWorkerResponse = {

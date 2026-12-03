@@ -1,4 +1,4 @@
-import type { NaturalnessSettings } from "@/types/studio";
+import type { HealSpot, NaturalnessSettings } from "@/types/studio";
 
 /**
  * O(N) edge-replicated 2-pass box filter (horizontal + vertical sliding window).
@@ -16,7 +16,6 @@ function boxFilter(
   const win = 2 * radius + 1;
   const invWin = 1 / win;
 
-  // Horizontal pass: src -> tmp
   for (let y = 0; y < h; y++) {
     const rowOffset = y * w;
     let acc = src[rowOffset] * (radius + 1);
@@ -33,7 +32,6 @@ function boxFilter(
     }
   }
 
-  // Vertical pass: tmp -> dst
   for (let x = 0; x < w; x++) {
     let acc = tmp[x] * (radius + 1);
     for (let k = 1; k <= radius; k++) {
@@ -83,7 +81,6 @@ function estimateGlobalToneStats(
     const luma = Math.min(255, Math.max(0, Math.round(0.2126 * r + 0.7152 * g + 0.0722 * b)));
     hist[luma]++;
 
-    // Exclude clipped blacks/whites from white balance estimation
     if (luma > 18 && luma < 238) {
       sumR += r;
       sumG += g;
@@ -110,18 +107,15 @@ function estimateGlobalToneStats(
   const p95 = percentile(0.95);
   const strength = Math.max(0, Math.min(1, lightingBalance / 100));
 
-  // Gentle shadow lift for underexposed portraits, highlight recovery for bright skies/foreheads
   const shadowDeficit = Math.max(0, 0.43 - p50) * 1.35 + Math.max(0, 0.14 - p05) * 0.75;
   const shadowGain = Math.min(0.65, shadowDeficit * 1.45) * strength;
 
   const highlightExcess = Math.max(0, p95 - 0.87) * 2.2;
   const highlightGain = Math.min(0.45, highlightExcess) * strength;
 
-  // Mild S-curve clarity if image looks slightly flat (narrow dynamic spread)
   const spread = p95 - p05;
   const midContrast = Math.max(0, Math.min(0.22, (0.72 - spread) * 0.45)) * strength;
 
-  // Damped grey-world WB correction (max ±6% shift so natural skin & golden light stay intact)
   let wbGainR = 1;
   let wbGainG = 1;
   let wbGainB = 1;
@@ -156,11 +150,6 @@ function applyToneCurve(y: number, stats: GlobalToneStats): number {
   return out < 0 ? 0 : out > 1 ? 1 : out;
 }
 
-/**
- * Self-guided O(N) edge-preserving filter on a single channel.
- * Leaves `edgeA` (in [0..1]) in `outEdgeA` where 1 = crisp edge (eyes/hair/jaw),
- * and 0 = flat skin area suitable for gentle tone leveling.
- */
 function guidedSmooth(
   src: Float32Array,
   outSmooth: Float32Array,
@@ -174,16 +163,13 @@ function guidedSmooth(
   eps: number,
 ): void {
   const n = w * h;
-  // buf1 = meanI
   boxFilter(src, buf1, tmp, w, h, radius);
 
-  // outSmooth temporarily holds I*I -> buf2 = meanII
   for (let i = 0; i < n; i++) {
     outSmooth[i] = src[i] * src[i];
   }
   boxFilter(outSmooth, buf2, tmp, w, h, radius);
 
-  // a -> outSmooth, b -> buf2 (meanI stays in buf1 briefly)
   for (let i = 0; i < n; i++) {
     const meanI = buf1[i];
     const variance = Math.max(0, buf2[i] - meanI * meanI);
@@ -193,64 +179,166 @@ function guidedSmooth(
     buf2[i] = b;
   }
 
-  // outEdgeA = meanA, buf1 = meanB
   boxFilter(outSmooth, outEdgeA, tmp, w, h, radius);
   boxFilter(buf2, buf1, tmp, w, h, radius);
 
-  // outSmooth = meanA * I + meanB
   for (let i = 0; i < n; i++) {
     outSmooth[i] = outEdgeA[i] * src[i] + buf1[i];
   }
 }
 
 /**
- * Runs 100% local, zero-API natural portrait enhancement using two-scale
- * self-guided frequency separation, chroma denoising, adaptive tonal balance,
- * and skin-protected eye/detail clarity.
- *
- * Processes in bounded overlapping horizontal strips so even 48MP photos stay
- * under ~90MB peak worker memory with identical pixel output.
+ * Texture-preserving radial spot healing.
+ * Blends surrounding skin tone from an outer sampling ring while transferring
+ * subtle neighboring pore grain so healed blemishes never look blurry/plastic.
  */
+export function applySpotHeal(
+  data: Uint8ClampedArray,
+  w: number,
+  h: number,
+  spots: HealSpot[],
+): void {
+  if (spots.length === 0) return;
+  const minDim = Math.min(w, h);
+  const srcCopy = new Uint8ClampedArray(data);
+
+  for (const spot of spots) {
+    const cx = Math.round(spot.x * w);
+    const cy = Math.round(spot.y * h);
+    const r = Math.max(4, Math.round(spot.radius * minDim));
+    const outerR = r + Math.max(4, Math.round(r * 0.65));
+
+    // Estimate clean mean skin color from the surrounding outer ring
+    let sumR = 0;
+    let sumG = 0;
+    let sumB = 0;
+    let ringCount = 0;
+
+    const ringMinY = Math.max(0, cy - outerR);
+    const ringMaxY = Math.min(h - 1, cy + outerR);
+    const ringMinX = Math.max(0, cx - outerR);
+    const ringMaxX = Math.min(w - 1, cx + outerR);
+
+    for (let y = ringMinY; y <= ringMaxY; y++) {
+      const dy = y - cy;
+      for (let x = ringMinX; x <= ringMaxX; x++) {
+        const dx = x - cx;
+        const d2 = dx * dx + dy * dy;
+        if (d2 >= r * r && d2 <= outerR * outerR) {
+          const idx = (y * w + x) * 4;
+          sumR += srcCopy[idx];
+          sumG += srcCopy[idx + 1];
+          sumB += srcCopy[idx + 2];
+          ringCount++;
+        }
+      }
+    }
+
+    if (ringCount === 0) continue;
+    const meanR = sumR / ringCount;
+    const meanG = sumG / ringCount;
+    const meanB = sumB / ringCount;
+
+    // Sample offset for borrowing natural skin pores from adjacent clean patch
+    const texShiftX = cx + r + 3 < w ? r + 2 : -(r + 2);
+    const texShiftY = cy + r + 3 < h ? Math.round(r * 0.45) : -Math.round(r * 0.45);
+
+    const minY = Math.max(0, cy - r);
+    const maxY = Math.min(h - 1, cy + r);
+    const minX = Math.max(0, cx - r);
+    const maxX = Math.min(w - 1, cx + r);
+
+    for (let y = minY; y <= maxY; y++) {
+      const dy = y - cy;
+      for (let x = minX; x <= maxX; x++) {
+        const dx = x - cx;
+        const dist = Math.sqrt(dx * dx + dy * dy);
+        if (dist >= r) continue;
+
+        // Smooth raised-cosine blend (1 at center -> 0 at boundary)
+        const alpha = 0.5 * (1 + Math.cos((Math.PI * dist) / r));
+        const idx = (y * w + x) * 4;
+
+        // Directional ring-interpolated base + gentle pore texture transfer
+        const sx = Math.max(0, Math.min(w - 1, x + texShiftX));
+        const sy = Math.max(0, Math.min(h - 1, y + texShiftY));
+        const sIdx = (sy * w + sx) * 4;
+
+        const texLuma =
+          0.2126 * (srcCopy[sIdx] - meanR) +
+          0.7152 * (srcCopy[sIdx + 1] - meanG) +
+          0.0722 * (srcCopy[sIdx + 2] - meanB);
+        const poreTransfer = Math.max(-14, Math.min(14, texLuma * 0.55));
+
+        const targetR = meanR + poreTransfer;
+        const targetG = meanG + poreTransfer;
+        const targetB = meanB + poreTransfer;
+
+        data[idx] = Math.max(
+          0,
+          Math.min(255, Math.round(data[idx] * (1 - alpha) + targetR * alpha)),
+        );
+        data[idx + 1] = Math.max(
+          0,
+          Math.min(255, Math.round(data[idx + 1] * (1 - alpha) + targetG * alpha)),
+        );
+        data[idx + 2] = Math.max(
+          0,
+          Math.min(255, Math.round(data[idx + 2] * (1 - alpha) + targetB * alpha)),
+        );
+      }
+    }
+
+    // Keep srcCopy in sync if overlapping multiple spots are clicked near each other
+    srcCopy.set(data);
+  }
+}
+
 export function enhancePortraitLocally(
   input: ImageData,
   settings: NaturalnessSettings,
   onProgress?: (percent: number) => void,
+  healSpots: HealSpot[] = [],
 ): ImageData {
   const { width: w, height: h, data } = input;
   const out = new Uint8ClampedArray(data.length);
 
   if (!settings.enabled) {
     out.set(data);
+    if (healSpots.length > 0) {
+      applySpotHeal(out, w, h, healSpots);
+    }
     onProgress?.(100);
     return new ImageData(out, w, h);
   }
 
+  // Apply manual spot healing before frequency separation so pores integrate naturally
+  const workingInput = healSpots.length > 0 ? new Uint8ClampedArray(data) : data;
+  if (healSpots.length > 0) {
+    applySpotHeal(workingInput, w, h, healSpots);
+  }
+
   onProgress?.(5);
-  const stats = estimateGlobalToneStats(data, w, h, settings.lightingBalance);
+  const stats = estimateGlobalToneStats(workingInput, w, h, settings.lightingBalance);
 
   const fidelity = Math.max(0, Math.min(1, settings.naturalness / 100));
   const clarityNorm = Math.max(0, Math.min(1, settings.clarity / 100));
 
-  // Scale radii proportionally to image size so skin pore & blemish scales stay consistent
   const minDim = Math.min(w, h);
   const rFine = Math.max(2, Math.min(10, Math.round(minDim * 0.0038)));
   const rMed = Math.max(5, Math.min(26, Math.round(minDim * 0.0145)));
   const rChroma = Math.max(3, Math.min(14, Math.round(minDim * 0.0065)));
 
-  // Lower fidelity -> stronger mid-frequency blemish/blotch leveling,
-  // while fine high-frequency pores stay strongly anchored (>58% even at lowest slider).
   const midSmoothStrength = 0.14 + 0.68 * Math.pow(1 - fidelity, 1.15);
   const fineNoiseFloor = 0.008 + 0.014 * (1 - fidelity);
   const textureRetain = 0.58 + 0.42 * fidelity;
   const edgeClarityBoost = 0.12 + 0.42 * clarityNorm;
   const chromaSmoothStrength = 0.25 + 0.45 * (1 - fidelity);
 
-  // Strip height keeps buffer footprint strictly bounded on huge images
   const targetStripPixels = 2_400_000;
   const maxStripH = Math.max(128, Math.floor(targetStripPixels / Math.max(1, w)));
   const overlap = rMed * 3 + 4;
 
-  // Allocate reusable strip scratch buffers sized to the largest strip
   const allocH = Math.min(h, maxStripH + overlap * 2);
   const maxN = w * allocH;
 
@@ -275,15 +363,14 @@ export function enhancePortraitLocally(
     const stripH = padBot - padTop;
     const stripN = w * stripH;
 
-    // 1. Convert strip RGB -> balanced Y, Cb, Cr
     for (let sy = 0; sy < stripH; sy++) {
       const srcRow = (padTop + sy) * w;
       const dstRow = sy * w;
       for (let x = 0; x < w; x++) {
         const pIdx = (srcRow + x) * 4;
-        const r = Math.min(1, (data[pIdx] / 255) * stats.wbGainR);
-        const g = Math.min(1, (data[pIdx + 1] / 255) * stats.wbGainG);
-        const b = Math.min(1, (data[pIdx + 2] / 255) * stats.wbGainB);
+        const r = Math.min(1, (workingInput[pIdx] / 255) * stats.wbGainR);
+        const g = Math.min(1, (workingInput[pIdx + 1] / 255) * stats.wbGainG);
+        const b = Math.min(1, (workingInput[pIdx + 2] / 255) * stats.wbGainB);
 
         const yOrig = 0.2126 * r + 0.7152 * g + 0.0722 * b;
         const yBal = applyToneCurve(yOrig, stats);
@@ -295,44 +382,45 @@ export function enhancePortraitLocally(
       }
     }
 
-    // 2. Two-scale self-guided decomposition on luminance
-    // Fine scale separates pores/hair/noise; medium scale separates blotches/uneven shadows.
     guidedSmooth(luma, baseFine, edgeFine, buf1, buf2, tmp, w, stripH, rFine, 0.0045);
-    guidedSmooth(baseFine, baseMed, edgeMed, buf1, buf2, tmp, w, stripH, rMed, 0.018 + 0.025 * (1 - fidelity));
+    guidedSmooth(
+      baseFine,
+      baseMed,
+      edgeMed,
+      buf1,
+      buf2,
+      tmp,
+      w,
+      stripH,
+      rMed,
+      0.018 + 0.025 * (1 - fidelity),
+    );
 
-    // 3. Reconstruct enhanced luminance into baseFine (freeing luma/baseMed roles cleanly)
     for (let i = 0; i < stripN; i++) {
       const y = luma[i];
       const fBase = baseFine[i];
       const mBase = baseMed[i];
       const edgeW = Math.min(1, Math.max(edgeFine[i], edgeMed[i]));
 
-      // Mid-frequency unevenness (blemishes, lighting blotches)
       const midFreq = fBase - mBase;
-      // High-frequency detail (skin pores, eyelashes, iris, hair strands)
       const highFreq = y - fBase;
 
-      // Soft-coring removes micro sensor noise while keeping real skin pore texture crisp
       const absH = Math.abs(highFreq);
       let cleanedHigh = highFreq;
       if (absH < fineNoiseFloor) {
         cleanedHigh *= 0.35 + 0.65 * (absH / fineNoiseFloor);
       }
 
-      // Smooth mid-frequency skin blotches ONLY on flat areas (low edgeW)
       const midFactor = 1 - midSmoothStrength * (1 - edgeW);
-      // Protect pores naturally, and boost crispness primarily on edges (eyes, brows, hair)
       const highFactor = textureRetain + edgeClarityBoost * edgeW;
 
       const enhancedY = mBase + midFreq * midFactor + cleanedHigh * highFactor;
       luma[i] = enhancedY < 0 ? 0 : enhancedY > 1 ? 1 : enhancedY;
     }
 
-    // 4. Edge-protected chroma denoising (smooths color noise without bleeding across lips/eyes)
     boxFilter(cbBuf, buf1, tmp, w, stripH, rChroma);
     boxFilter(crBuf, buf2, tmp, w, stripH, rChroma);
 
-    // 5. Write non-overlapping interior rows [yStart, yEnd) back to RGBA output
     const writeStartSy = yStart - padTop;
     const writeEndSy = yEnd - padTop;
 
@@ -350,8 +438,6 @@ export function enhancePortraitLocally(
         const cb = cbBuf[sIdx] * (1 - cMix) + buf1[sIdx] * cMix;
         const cr = crBuf[sIdx] * (1 - cMix) + buf2[sIdx] * cMix;
 
-        // Exact inverse of (cb = B - Y, cr = R - Y) with Y = 0.2126R + 0.7152G + 0.0722B:
-        // G = Y - (0.2126 * cr + 0.0722 * cb) / 0.7152
         const rOut = yOut + cr;
         const bOut = yOut + cb;
         const gOut = yOut - (0.2126 * cr + 0.0722 * cb) / 0.7152;
@@ -359,7 +445,7 @@ export function enhancePortraitLocally(
         out[pIdx] = rOut <= 0 ? 0 : rOut >= 1 ? 255 : Math.round(rOut * 255);
         out[pIdx + 1] = gOut <= 0 ? 0 : gOut >= 1 ? 255 : Math.round(gOut * 255);
         out[pIdx + 2] = bOut <= 0 ? 0 : bOut >= 1 ? 255 : Math.round(bOut * 255);
-        out[pIdx + 3] = data[pIdx + 3];
+        out[pIdx + 3] = workingInput[pIdx + 3];
       }
     }
 

@@ -1,3 +1,4 @@
+import { renderTransformedCanvas } from "./transformCanvas";
 import { renderGradeFallback2D, WebGLGradeRenderer } from "./webglGrade";
 import type { ExportFormat, StudioPhotoJob } from "@/types/studio";
 
@@ -22,20 +23,23 @@ export async function exportStudioPhoto(
   format: ExportFormat,
   quality: number,
 ): Promise<void> {
-  const sourceUrl =
-    job.naturalnessConfig.enabled && job.enhancedUrl ? job.enhancedUrl : job.originalUrl;
+  const useEnhanced =
+    (job.naturalnessConfig.enabled || job.healSpots.length > 0) && Boolean(job.enhancedUrl);
+  const sourceUrl = useEnhanced && job.enhancedUrl ? job.enhancedUrl : job.originalUrl;
+
   const img = await loadImage(sourceUrl);
-  const w = img.naturalWidth;
-  const h = img.naturalHeight;
+  const transformed = renderTransformedCanvas(img, job.transform, { applyCrop: true });
+  const w = transformed.width;
+  const h = transformed.height;
 
   const canvas = document.createElement("canvas");
   const renderer = new WebGLGradeRenderer(canvas);
 
   if (renderer.isSupported() && w <= renderer.maxTextureSize && h <= renderer.maxTextureSize) {
-    renderer.setSource(img, w, h);
+    renderer.setSource(transformed, w, h);
     renderer.render(job.grade);
   } else {
-    renderGradeFallback2D(canvas, img, job.grade);
+    renderGradeFallback2D(canvas, transformed, job.grade);
   }
 
   const blob = await new Promise<Blob>((resolve, reject) => {

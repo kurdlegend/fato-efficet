@@ -2,9 +2,10 @@
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { BeforeAfterCanvas } from "@/components/studio/BeforeAfterCanvas";
-import { ControlPanel } from "@/components/studio/ControlPanel";
 import { ExportModal } from "@/components/studio/ExportModal";
 import { QueueFilmstrip } from "@/components/studio/QueueFilmstrip";
+import { StudioDrawer } from "@/components/studio/StudioDrawer";
+import { StudioRail } from "@/components/studio/StudioRail";
 import { StudioTopBar } from "@/components/studio/StudioTopBar";
 import { UploadDropzone } from "@/components/studio/UploadDropzone";
 import { getDirection, MESSAGES } from "@/lib/i18n";
@@ -14,15 +15,21 @@ import {
   createGradeFromPreset,
   DEFAULT_GRADE,
   DEFAULT_NATURALNESS,
+  DEFAULT_TRANSFORM,
 } from "@/lib/image/presets";
 import { canAddMoreToQueue } from "@/lib/quota/policy";
 import type {
+  CropRect,
+  EditSnapshot,
   ExportFormat,
   GradePresetId,
   GradeSettings,
+  HealSpot,
   Locale,
   NaturalnessSettings,
   StudioPhotoJob,
+  StudioToolTab,
+  TransformSettings,
 } from "@/types/studio";
 
 function readImageDimensions(url: string): Promise<{ width: number; height: number }> {
@@ -34,10 +41,22 @@ function readImageDimensions(url: string): Promise<{ width: number; height: numb
   });
 }
 
+function takeSnapshot(job: StudioPhotoJob): EditSnapshot {
+  return {
+    naturalnessConfig: { ...job.naturalnessConfig },
+    grade: { ...job.grade },
+    transform: { ...job.transform, crop: { ...job.transform.crop } },
+    healSpots: job.healSpots.map((s) => ({ ...s })),
+  };
+}
+
 export default function StudioPage() {
   const [locale, setLocale] = useState<Locale>("ckb");
   const [jobs, setJobs] = useState<StudioPhotoJob[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<StudioToolTab>("enhance");
+  const [healToolActive, setHealToolActive] = useState(false);
+  const [healBrushSize, setHealBrushSize] = useState(22);
   const [exportOpen, setExportOpen] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -49,13 +68,17 @@ export default function StudioPage() {
   const dir = getDirection(locale);
   const activeJob = jobs.find((j) => j.id === activeId) ?? jobs[0] ?? null;
 
-  // Sync document direction & language dynamically when toggling ckb <-> en
   useEffect(() => {
     document.documentElement.lang = locale;
     document.documentElement.dir = dir;
   }, [locale, dir]);
 
-  // Revoke all in-memory Object URLs cleanly on unmount
+  useEffect(() => {
+    if (activeTab !== "enhance" && healToolActive) {
+      setHealToolActive(false);
+    }
+  }, [activeTab, healToolActive]);
+
   useEffect(() => {
     const controllers = controllersRef.current;
     return () => {
@@ -71,22 +94,28 @@ export default function StudioPage() {
   }, []);
 
   const processEnhancement = useCallback(
-    async (jobId: string, originalUrl: string, settings: NaturalnessSettings) => {
+    async (
+      jobId: string,
+      originalUrl: string,
+      settings: NaturalnessSettings,
+      healSpots: HealSpot[],
+    ) => {
       const prevController = controllersRef.current.get(jobId);
       prevController?.abort();
 
       const controller = new AbortController();
       controllersRef.current.set(jobId, controller);
 
-      const targetKey = naturalnessConfigKey(settings);
+      const targetKey = naturalnessConfigKey(settings, healSpots);
+      const needsWorker = settings.enabled || healSpots.length > 0;
 
       setJobs((prev) =>
         prev.map((j) =>
           j.id === jobId
             ? {
                 ...j,
-                status: settings.enabled ? "enhancing" : "ready",
-                progress: settings.enabled ? 5 : 100,
+                status: needsWorker ? "enhancing" : "ready",
+                progress: needsWorker ? 5 : 100,
                 error: null,
               }
             : j,
@@ -97,6 +126,7 @@ export default function StudioPage() {
         const result = await runLocalEnhancement(
           originalUrl,
           settings,
+          healSpots,
           (progress) => {
             setJobs((prev) =>
               prev.map((j) => (j.id === jobId ? { ...j, progress } : j)),
@@ -119,7 +149,7 @@ export default function StudioPage() {
             }
             return {
               ...j,
-              enhancedUrl: settings.enabled ? result.objectUrl : null,
+              enhancedUrl: needsWorker ? result.objectUrl : null,
               enhancedConfigKey: targetKey,
               status: "ready",
               progress: 100,
@@ -174,6 +204,10 @@ export default function StudioPage() {
             enhancedConfigKey: null,
             naturalnessConfig: { ...DEFAULT_NATURALNESS },
             grade: { ...DEFAULT_GRADE },
+            transform: { ...DEFAULT_TRANSFORM, crop: { ...DEFAULT_TRANSFORM.crop } },
+            healSpots: [],
+            undoStack: [],
+            redoStack: [],
             status: "idle",
             progress: 0,
             processingMs: null,
@@ -190,15 +224,18 @@ export default function StudioPage() {
       setJobs((prev) => [...prev, ...created]);
       setActiveId((prev) => prev ?? created[0].id);
 
-      // Process newly added photos automatically (preserving naturalness default 82%)
       for (const job of created) {
-        void processEnhancement(job.id, job.originalUrl, job.naturalnessConfig);
+        void processEnhancement(
+          job.id,
+          job.originalUrl,
+          job.naturalnessConfig,
+          job.healSpots,
+        );
       }
     },
     [processEnhancement],
   );
 
-  // Support Ctrl+V image pasting straight into the studio
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
       const files = e.clipboardData?.files;
@@ -209,6 +246,99 @@ export default function StudioPage() {
     window.addEventListener("paste", onPaste);
     return () => window.removeEventListener("paste", onPaste);
   }, [handleFilesSelected]);
+
+  const handleUndo = useCallback(() => {
+    if (!activeJob || activeJob.undoStack.length === 0) return;
+    const jobId = activeJob.id;
+    const targetSnapshot = activeJob.undoStack[activeJob.undoStack.length - 1];
+    const currentSnapshot = takeSnapshot(activeJob);
+    const targetKey = naturalnessConfigKey(
+      targetSnapshot.naturalnessConfig,
+      targetSnapshot.healSpots,
+    );
+    const needsWorker = targetKey !== activeJob.enhancedConfigKey;
+
+    setJobs((prev) =>
+      prev.map((j) =>
+        j.id === jobId
+          ? {
+              ...j,
+              naturalnessConfig: targetSnapshot.naturalnessConfig,
+              grade: targetSnapshot.grade,
+              transform: targetSnapshot.transform,
+              healSpots: targetSnapshot.healSpots,
+              undoStack: j.undoStack.slice(0, -1),
+              redoStack: [...j.redoStack, currentSnapshot],
+            }
+          : j,
+      ),
+    );
+
+    if (needsWorker) {
+      void processEnhancement(
+        jobId,
+        activeJob.originalUrl,
+        targetSnapshot.naturalnessConfig,
+        targetSnapshot.healSpots,
+      );
+    }
+  }, [activeJob, processEnhancement]);
+
+  const handleRedo = useCallback(() => {
+    if (!activeJob || activeJob.redoStack.length === 0) return;
+    const jobId = activeJob.id;
+    const targetSnapshot = activeJob.redoStack[activeJob.redoStack.length - 1];
+    const currentSnapshot = takeSnapshot(activeJob);
+    const targetKey = naturalnessConfigKey(
+      targetSnapshot.naturalnessConfig,
+      targetSnapshot.healSpots,
+    );
+    const needsWorker = targetKey !== activeJob.enhancedConfigKey;
+
+    setJobs((prev) =>
+      prev.map((j) =>
+        j.id === jobId
+          ? {
+              ...j,
+              naturalnessConfig: targetSnapshot.naturalnessConfig,
+              grade: targetSnapshot.grade,
+              transform: targetSnapshot.transform,
+              healSpots: targetSnapshot.healSpots,
+              undoStack: [...j.undoStack, currentSnapshot],
+              redoStack: j.redoStack.slice(0, -1),
+            }
+          : j,
+      ),
+    );
+
+    if (needsWorker) {
+      void processEnhancement(
+        jobId,
+        activeJob.originalUrl,
+        targetSnapshot.naturalnessConfig,
+        targetSnapshot.healSpots,
+      );
+    }
+  }, [activeJob, processEnhancement]);
+
+  // Global keyboard shortcuts: Ctrl+Z / Ctrl+Y
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      if (e.key.toLowerCase() === "z" && !e.shiftKey) {
+        e.preventDefault();
+        handleUndo();
+      } else if (
+        (e.key.toLowerCase() === "z" && e.shiftKey) ||
+        e.key.toLowerCase() === "y"
+      ) {
+        e.preventDefault();
+        handleRedo();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handleUndo, handleRedo]);
 
   const handleRemoveJob = (id: string) => {
     controllersRef.current.get(id)?.abort();
@@ -249,46 +379,188 @@ export default function StudioPage() {
   ) => {
     if (!activeJob) return;
     const jobId = activeJob.id;
-    const origUrl = activeJob.originalUrl;
-    const nextKey = naturalnessConfigKey(next);
+    const nextKey = naturalnessConfigKey(next, activeJob.healSpots);
 
     setJobs((prev) =>
-      prev.map((j) => (j.id === jobId ? { ...j, naturalnessConfig: next } : j)),
+      prev.map((j) =>
+        j.id === jobId
+          ? {
+              ...j,
+              naturalnessConfig: next,
+              undoStack: triggerReprocess
+                ? [...j.undoStack.slice(-24), takeSnapshot(j)]
+                : j.undoStack,
+              redoStack: triggerReprocess ? [] : j.redoStack,
+            }
+          : j,
+      ),
     );
 
     if (triggerReprocess && nextKey !== activeJob.enhancedConfigKey) {
-      void processEnhancement(jobId, origUrl, next);
+      void processEnhancement(jobId, activeJob.originalUrl, next, activeJob.healSpots);
     }
   };
 
-  const handleChangeGrade = (next: GradeSettings) => {
+  const handleAddHealSpot = (origX: number, origY: number, normRadius: number) => {
+    if (!activeJob) return;
+    const jobId = activeJob.id;
+    const spot: HealSpot = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      x: origX,
+      y: origY,
+      radius: normRadius,
+    };
+    const nextSpots = [...activeJob.healSpots, spot];
+
+    setJobs((prev) =>
+      prev.map((j) =>
+        j.id === jobId
+          ? {
+              ...j,
+              healSpots: nextSpots,
+              undoStack: [...j.undoStack.slice(-24), takeSnapshot(j)],
+              redoStack: [],
+            }
+          : j,
+      ),
+    );
+
+    void processEnhancement(
+      jobId,
+      activeJob.originalUrl,
+      activeJob.naturalnessConfig,
+      nextSpots,
+    );
+  };
+
+  const handleUndoHealSpot = () => {
+    if (!activeJob || activeJob.healSpots.length === 0) return;
+    const nextSpots = activeJob.healSpots.slice(0, -1);
+    const jobId = activeJob.id;
+
+    setJobs((prev) =>
+      prev.map((j) =>
+        j.id === jobId
+          ? {
+              ...j,
+              healSpots: nextSpots,
+              undoStack: [...j.undoStack.slice(-24), takeSnapshot(j)],
+              redoStack: [],
+            }
+          : j,
+      ),
+    );
+
+    void processEnhancement(
+      jobId,
+      activeJob.originalUrl,
+      activeJob.naturalnessConfig,
+      nextSpots,
+    );
+  };
+
+  const handleClearHealSpots = () => {
+    if (!activeJob || activeJob.healSpots.length === 0) return;
+    const jobId = activeJob.id;
+
+    setJobs((prev) =>
+      prev.map((j) =>
+        j.id === jobId
+          ? {
+              ...j,
+              healSpots: [],
+              undoStack: [...j.undoStack.slice(-24), takeSnapshot(j)],
+              redoStack: [],
+            }
+          : j,
+      ),
+    );
+
+    void processEnhancement(
+      jobId,
+      activeJob.originalUrl,
+      activeJob.naturalnessConfig,
+      [],
+    );
+  };
+
+  const handleChangeGrade = (next: GradeSettings, recordHistory = false) => {
     if (!activeJob) return;
     const jobId = activeJob.id;
     setJobs((prev) =>
-      prev.map((j) => (j.id === jobId ? { ...j, grade: next } : j)),
+      prev.map((j) =>
+        j.id === jobId
+          ? {
+              ...j,
+              grade: next,
+              undoStack: recordHistory
+                ? [...j.undoStack.slice(-24), takeSnapshot(j)]
+                : j.undoStack,
+              redoStack: recordHistory ? [] : j.redoStack,
+            }
+          : j,
+      ),
     );
   };
 
   const handleSelectPreset = (presetId: GradePresetId) => {
-    handleChangeGrade(createGradeFromPreset(presetId));
+    handleChangeGrade(createGradeFromPreset(presetId), true);
+  };
+
+  const handleChangeTransform = (next: TransformSettings) => {
+    if (!activeJob) return;
+    const jobId = activeJob.id;
+    setJobs((prev) =>
+      prev.map((j) =>
+        j.id === jobId
+          ? {
+              ...j,
+              transform: next,
+              undoStack: [...j.undoStack.slice(-24), takeSnapshot(j)],
+              redoStack: [],
+            }
+          : j,
+      ),
+    );
+  };
+
+  const handleChangeCrop = (crop: CropRect) => {
+    if (!activeJob) return;
+    const jobId = activeJob.id;
+    setJobs((prev) =>
+      prev.map((j) =>
+        j.id === jobId ? { ...j, transform: { ...j.transform, crop } } : j,
+      ),
+    );
   };
 
   const handleResetCurrent = () => {
     if (!activeJob) return;
     const jobId = activeJob.id;
-    const origUrl = activeJob.originalUrl;
     const resetNat = { ...DEFAULT_NATURALNESS };
     const resetGrade = { ...DEFAULT_GRADE };
+    const resetTransform = {
+      ...DEFAULT_TRANSFORM,
+      crop: { ...DEFAULT_TRANSFORM.crop },
+    };
 
     setJobs((prev) =>
       prev.map((j) =>
         j.id === jobId
-          ? { ...j, naturalnessConfig: resetNat, grade: resetGrade }
+          ? {
+              ...j,
+              naturalnessConfig: resetNat,
+              grade: resetGrade,
+              transform: resetTransform,
+              healSpots: [],
+              undoStack: [...j.undoStack.slice(-24), takeSnapshot(j)],
+              redoStack: [],
+            }
           : j,
       ),
     );
-    if (naturalnessConfigKey(resetNat) !== activeJob.enhancedConfigKey) {
-      void processEnhancement(jobId, origUrl, resetNat);
+    if (naturalnessConfigKey(resetNat, []) !== activeJob.enhancedConfigKey) {
+      void processEnhancement(jobId, activeJob.originalUrl, resetNat, []);
     }
   };
 
@@ -301,15 +573,15 @@ export default function StudioPage() {
   const handleEnhanceAll = () => {
     if (!activeJob) return;
     const templateNat = { ...activeJob.naturalnessConfig };
-    const targetKey = naturalnessConfigKey(templateNat);
 
     setJobs((prev) =>
       prev.map((j) => ({ ...j, naturalnessConfig: { ...templateNat } })),
     );
 
     for (const job of jobs) {
+      const targetKey = naturalnessConfigKey(templateNat, job.healSpots);
       if (job.enhancedConfigKey !== targetKey || job.status !== "ready") {
-        void processEnhancement(job.id, job.originalUrl, templateNat);
+        void processEnhancement(job.id, job.originalUrl, templateNat, job.healSpots);
       }
     }
   };
@@ -336,7 +608,7 @@ export default function StudioPage() {
           void handleFilesSelected(e.dataTransfer.files);
         }
       }}
-      className="h-dvh flex flex-col bg-[#090b0f] text-zinc-100 overflow-hidden"
+      className="h-dvh flex flex-col bg-[#080a0e] text-zinc-100 overflow-hidden"
     >
       <input
         ref={fileInputRef}
@@ -356,7 +628,11 @@ export default function StudioPage() {
         t={t}
         locale={locale}
         hasPhotos={Boolean(activeJob)}
-        photoCount={jobs.length}
+        photoName={activeJob?.fileName}
+        canUndo={Boolean(activeJob && activeJob.undoStack.length > 0)}
+        canRedo={Boolean(activeJob && activeJob.redoStack.length > 0)}
+        onUndo={handleUndo}
+        onRedo={handleRedo}
         onToggleLocale={() => setLocale((l) => (l === "ckb" ? "en" : "ckb"))}
         onAddPhotosClick={() => fileInputRef.current?.click()}
         onOpenExport={() => setExportOpen(true)}
@@ -371,8 +647,42 @@ export default function StudioPage() {
         />
       ) : (
         <main className="flex-1 flex flex-col lg:flex-row min-h-0 overflow-hidden">
-          <div className="flex-1 flex flex-col min-h-0 min-w-0 overflow-hidden">
-            <BeforeAfterCanvas t={t} job={activeJob} />
+          <StudioRail
+            t={t}
+            activeTab={activeTab}
+            onSelectTab={setActiveTab}
+          />
+
+          <StudioDrawer
+            t={t}
+            activeTab={activeTab}
+            job={activeJob}
+            totalPhotos={jobs.length}
+            healToolActive={healToolActive}
+            healBrushSize={healBrushSize}
+            onToggleHealTool={() => setHealToolActive((v) => !v)}
+            onChangeHealBrushSize={setHealBrushSize}
+            onUndoHealSpot={handleUndoHealSpot}
+            onClearHealSpots={handleClearHealSpots}
+            onChangeNaturalness={handleChangeNaturalness}
+            onChangeGrade={handleChangeGrade}
+            onSelectPreset={handleSelectPreset}
+            onChangeTransform={handleChangeTransform}
+            onResetCurrent={handleResetCurrent}
+            onApplyGradeToAll={handleApplyGradeToAll}
+            onEnhanceAll={handleEnhanceAll}
+          />
+
+          <div className="order-1 lg:order-none flex-1 flex flex-col min-h-0 min-w-0 overflow-hidden">
+            <BeforeAfterCanvas
+              t={t}
+              job={activeJob}
+              activeTab={activeTab}
+              healToolActive={healToolActive}
+              healBrushSize={healBrushSize}
+              onAddHealSpot={handleAddHealSpot}
+              onChangeCrop={handleChangeCrop}
+            />
             <QueueFilmstrip
               t={t}
               jobs={jobs}
@@ -382,18 +692,6 @@ export default function StudioPage() {
               onAddClick={() => fileInputRef.current?.click()}
             />
           </div>
-
-          <ControlPanel
-            t={t}
-            job={activeJob}
-            totalPhotos={jobs.length}
-            onChangeNaturalness={handleChangeNaturalness}
-            onChangeGrade={handleChangeGrade}
-            onSelectPreset={handleSelectPreset}
-            onResetCurrent={handleResetCurrent}
-            onApplyGradeToAll={handleApplyGradeToAll}
-            onEnhanceAll={handleEnhanceAll}
-          />
         </main>
       )}
 

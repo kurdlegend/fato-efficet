@@ -1,9 +1,15 @@
 import { enhancePortraitLocally } from "./portraitEnhancer";
 import type { EnhanceWorkerRequest, EnhanceWorkerResponse } from "@/workers/enhance.worker";
-import type { NaturalnessSettings } from "@/types/studio";
+import type { HealSpot, NaturalnessSettings } from "@/types/studio";
 
-export function naturalnessConfigKey(settings: NaturalnessSettings): string {
-  return `${settings.enabled ? 1 : 0}:${settings.naturalness}:${settings.lightingBalance}:${settings.clarity}`;
+export function naturalnessConfigKey(
+  settings: NaturalnessSettings,
+  healSpots: HealSpot[] = [],
+): string {
+  const spotsKey = healSpots
+    .map((s) => `${s.x.toFixed(4)},${s.y.toFixed(4)},${s.radius.toFixed(4)}`)
+    .join(";");
+  return `${settings.enabled ? 1 : 0}:${settings.naturalness}:${settings.lightingBalance}:${settings.clarity}|${spotsKey}`;
 }
 
 async function decodeImageDataFromUrl(url: string): Promise<ImageData> {
@@ -65,10 +71,11 @@ export interface RunEnhanceResult {
 export async function runLocalEnhancement(
   originalUrl: string,
   settings: NaturalnessSettings,
+  healSpots: HealSpot[],
   onProgress?: (progress: number) => void,
   signal?: AbortSignal,
 ): Promise<RunEnhanceResult> {
-  if (!settings.enabled) {
+  if (!settings.enabled && healSpots.length === 0) {
     return { objectUrl: originalUrl, processingMs: 0 };
   }
 
@@ -78,7 +85,7 @@ export async function runLocalEnhancement(
 
   const worker = getEnhanceWorker();
   if (!worker) {
-    const out = enhancePortraitLocally(imageData, settings, onProgress);
+    const out = enhancePortraitLocally(imageData, settings, onProgress, healSpots);
     const objectUrl = await encodeImageDataToObjectUrl(out);
     return { objectUrl, processingMs: Math.round(performance.now() - startedAt) };
   }
@@ -128,6 +135,7 @@ export async function runLocalEnhancement(
       height: imageData.height,
       buffer: copyBuffer,
       settings,
+      healSpots,
     };
     worker.postMessage(payload, [copyBuffer]);
   });
